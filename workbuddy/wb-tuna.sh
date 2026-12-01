@@ -4,6 +4,7 @@
 # 用法:
 #   bash wb.sh              一键：下 rootfs → 装客户端 → VNC 登录 → 取 token → 签到 → 开每日自动
 #   bash wb.sh token        token 过期后重新取
+#   bash wb.sh refresh      用 refresh 凭证自动续期（不需要开图形界面）
 #   bash wb.sh checkin      手动签到
 #   bash wb.sh status       查看状态
 #   bash wb.sh auto [off]   开关每日自动签到
@@ -119,7 +120,13 @@ if(typeof t==='object'){if(!t.envelope){console.error('accessToken 格式不认�
 const dom=String(a.domain||c.domain||'www.workbuddy.cn');
 let u=a.uid||a.userId||a.user_id||(a.user&&(a.user.uid||a.user.id))||'';
 u=u?String(u):juid(t);
-const blob='WB1.'+Buffer.from(JSON.stringify({d:dom,t:t,u:u}),'utf8').toString('base64').replace(/\+/g,'-').replace(/\//g,'_').replace(/=+/g,'');
+let rt='';
+try{
+  const r0=a.refreshToken;
+  if(r0&&typeof r0==='object'&&r0.envelope)rt=dec(r0.envelope,key());
+  else if(typeof r0==='string')rt=r0;
+}catch(e){}
+const blob='WB1.'+Buffer.from(JSON.stringify({d:dom,t:t,u:u,r:rt,e:Number(a.refreshExpiresAt||0)}),'utf8').toString('base64').replace(/\+/g,'-').replace(/\//g,'_').replace(/=+/g,'');
 console.log(blob);
 JS
 }
@@ -233,6 +240,9 @@ def checkin():
             changed = True
         who = a.get("uid") or "未知账号"
         st, data = api(a, "/v2/billing/meter/daily-checkin")
+        if st == 401 and apply_refresh(a):
+            changed = True
+            st, data = api(a, "/v2/billing/meter/daily-checkin")
         code = data.get("code") if isinstance(data, dict) else None
         if st == 401:
             log("[%s] 凭证已失效，需要重新取 token： bash ~/wb.sh token" % who)
@@ -260,6 +270,10 @@ def do_import(blob):
     blob += "=" * (-len(blob) % 4)
     o = json.loads(base64.urlsafe_b64decode(blob.encode()).decode())
     acct = {"domain": o.get("d") or DOM, "accessToken": o.get("t") or "", "uid": str(o.get("u") or "")}
+    if o.get("r"):
+        acct["refreshToken"] = o.get("r")
+    if o.get("e"):
+        acct["refreshExpiresAt"] = int(o.get("e") or 0)
     if not acct["accessToken"]:
         log("凭证里没有 token")
         return 1
@@ -272,6 +286,82 @@ def do_import(blob):
     when = datetime.datetime.fromtimestamp(int(exp)).strftime("%Y-%m-%d") if exp else "未知"
     log("凭证已导入（uid=%s），当前共 %d 个账号，到期约 %s" % (acct["uid"] or "?", len(accts), when))
     return 0
+
+
+def post_refresh(a):
+    dom = (a.get("domain") or DOM).replace("https://", "").replace("http://", "").strip().rstrip("/")
+    req = urllib.request.Request(
+        "https://" + dom + "/v2/auth/token/refresh",
+        data=b"{}",
+        method="POST",
+        headers={
+            "X-Refresh-Token": str(a.get("refreshToken") or ""),
+            "X-Auth-Refresh-Source": "plugin",
+            "X-Domain": dom,
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "WorkBuddy",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            return e.code, json.loads(e.read().decode("utf-8"))
+        except Exception:
+            return e.code, {}
+    except Exception as e:
+        return 0, {"error": str(e)}
+
+
+def apply_refresh(a):
+    """用 refreshToken 换新 accessToken，成功返回 True"""
+    if not a.get("refreshToken"):
+        return False
+    st, data = post_refresh(a)
+    d = data.get("data") if isinstance(data, dict) else None
+    if st != 200 or not isinstance(d, dict) or not d.get("accessToken"):
+        return False
+    a["accessToken"] = d.get("accessToken")
+    if d.get("refreshToken"):
+        a["refreshToken"] = d.get("refreshToken")
+    if d.get("refreshExpiresAt"):
+        a["refreshExpiresAt"] = int(d.get("refreshExpiresAt"))
+    elif d.get("refreshExpiresIn"):
+        a["refreshExpiresAt"] = int(time.time() + int(d["refreshExpiresIn"]))
+    return True
+
+
+def do_refresh(force=False):
+    accts = load()
+    if not accts:
+        log("还没导入凭证，先运行： bash ~/wb.sh token")
+        return 2
+    rc = 0
+    changed = False
+    for a in accts:
+        who = a.get("uid") or "未知账号"
+        exp = int(jwt(a.get("accessToken") or "").get("exp") or 0)
+        left = (exp - int(time.time())) if exp else 0
+        if not force and left > 3 * 86400:
+            log("[%s] 到期还有 %d 天，暂不续期" % (who, left // 86400))
+            continue
+        if not a.get("refreshToken"):
+            log("[%s] 这份凭证没有续期能力，只能重新登录： bash ~/wb.sh gui" % who)
+            rc = max(rc, 3)
+            continue
+        if apply_refresh(a):
+            ne = int(jwt(a["accessToken"]).get("exp") or 0)
+            when = datetime.datetime.fromtimestamp(ne).strftime("%Y-%m-%d") if ne else "未知"
+            log("[%s] 续期成功，新到期 %s" % (who, when))
+            changed = True
+        else:
+            log("[%s] 续期失败（refresh 可能已超 60 天），需要重新登录： bash ~/wb.sh gui" % who)
+            rc = max(rc, 3)
+    if changed:
+        save(accts)
+    return rc
 
 
 def read_pid():
@@ -298,9 +388,11 @@ def status():
     log("账号数：%d" % len(accts))
     for a in accts:
         exp = jwt(a.get("accessToken", "")).get("exp")
-        log("  uid=%s  域名=%s  到期=%s" % (
-            a.get("uid") or "(空)", a.get("domain"),
-            datetime.datetime.fromtimestamp(int(exp)).strftime("%Y-%m-%d") if exp else "未知"))
+        rexp = a.get("refreshExpiresAt") or 0
+        log("  uid=%s  到期=%s  续期=%s" % (
+            a.get("uid") or "(空)",
+            datetime.datetime.fromtimestamp(int(exp)).strftime("%Y-%m-%d") if exp else "未知",
+            ("可用到 " + datetime.datetime.fromtimestamp(int(rexp)).strftime("%Y-%m-%d")) if (a.get("refreshToken") and rexp) else "无（需重新登录）"))
     pid = read_pid()
     log("自动签到：%s" % ("运行中 (PID %d)" % pid if pid and alive(pid) else "未开启"))
     return 0
@@ -351,6 +443,10 @@ def daemon():
                 t += datetime.timedelta(days=1)
             log("下次签到：%s" % t.strftime("%Y-%m-%d %H:%M"))
             time.sleep(max(1, (t - now).total_seconds()))
+            try:
+                do_refresh(False)
+            except Exception:
+                pass
             checkin()
             time.sleep(90)
     finally:
@@ -365,6 +461,8 @@ if cmd == "checkin":
     sys.exit(checkin())
 elif cmd == "import":
     sys.exit(do_import(" ".join(sys.argv[2:]) if len(sys.argv) > 2 else ""))
+elif cmd == "refresh":
+    sys.exit(do_refresh(force=len(sys.argv) > 2 and sys.argv[2] in ("force", "-f")))
 elif cmd == "status":
     sys.exit(status())
 elif cmd == "auto":
@@ -774,13 +872,14 @@ all_flow() {
   echo "================================================================"
   echo " 完成。以后每天 00:05 自动签到，不需要再开 VNC。"
   echo " 状态: bash wb.sh status      手动签: bash wb.sh checkin"
-  echo " token 约 55 天后过期，届时运行: bash wb.sh token"
+  echo " token 支持自动续期: bash wb.sh refresh（每天自动签到前也会先续期）"
   echo "================================================================"
 }
 
 case "${1:-all}" in
   all|install|run|"") all_flow ;;
   token) write_token_js; get_token && step "导入" && python3 -u "$APP/app.py" import "$(cat "$APP/token.txt")" ;;
+  refresh) ensure_python && write_app_py && python3 -u "$APP/app.py" refresh "${2:-}" ;;
   checkin) ensure_python && write_app_py && python3 -u "$APP/app.py" checkin ;;
   status) ensure_python && write_app_py && python3 -u "$APP/app.py" status ;;
   auto) ensure_python && write_app_py && python3 -u "$APP/app.py" auto "${2:-}" ;;
@@ -791,5 +890,5 @@ case "${1:-all}" in
        start_gui ;;
   diag) detect_arch >/dev/null 2>&1; diag ;;
   vnc) vnc ;;
-  *) echo "用法: $0 [all|token|checkin|status|auto [off]|stop|gui|diag|vnc]"; exit 1 ;;
+  *) echo "用法: $0 [all|token|refresh [force]|checkin|status|auto [off]|stop|gui|diag|vnc]"; exit 1 ;;
 esac
