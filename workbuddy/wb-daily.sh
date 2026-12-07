@@ -145,13 +145,19 @@ log("共 %d 个账号，续期阈值：剩余不足 %g 小时才续期" % (len(a
 for a in accts:
     who = a.get("uid") or "未知账号"
     exp = int(jwt(a.get("accessToken") or "").get("exp") or 0)
+    rexp = int(a.get("refreshExpiresAt") or 0)
     if not exp:
-        log("  [%s] 读不出到期时间" % who)
+        if rexp:
+            log("  [%s] access 到期未知｜refresh 可用到 %s" % (
+                who, datetime.datetime.fromtimestamp(rexp).strftime("%Y-%m-%d %H:%M")))
+        else:
+            log("  [%s] 读不出到期时间，本次直接尝试续期" % who)
+        due.append(a)
         continue
     exp_s = datetime.datetime.fromtimestamp(exp).strftime("%m-%d %H:%M")
     left = exp - now
     if left > AHEAD:
-        log("  [%s] 到期 %s｜距离续期还有 %s" % (who, exp_s, human(left - AHEAD)))
+        log("  [%s] 到期 %s｜距离续期还有 %s（共剩 %s）" % (who, exp_s, human(left - AHEAD), human(left)))
     else:
         log("  [%s] 到期 %s｜已到续期时间（剩余 %s）" % (who, exp_s, human(left)))
         due.append(a)
