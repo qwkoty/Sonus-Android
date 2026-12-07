@@ -109,10 +109,14 @@ def apply_refresh(a):
     a["accessToken"] = d["accessToken"]
     if d.get("refreshToken"):
         a["refreshToken"] = d["refreshToken"]
-    if d.get("refreshExpiresAt"):
-        a["refreshExpiresAt"] = int(d["refreshExpiresAt"])
-    elif d.get("refreshExpiresIn"):
-        a["refreshExpiresAt"] = int(time.time() + int(d["refreshExpiresIn"]))
+    if d.get("refreshExpiresAt") or d.get("refreshExpiresIn"):
+        v = d.get("refreshExpiresAt") or d.get("refreshExpiresIn")
+        v = float(v)
+        if v > 1e12:
+            v = int(v // 1000)
+        elif v <= 1e8:
+            v = int(time.time() + v)
+        a["refreshExpiresAt"] = int(v)
     return True
 
 

@@ -126,7 +126,9 @@ try{
   if(r0&&typeof r0==='object'&&r0.envelope)rt=dec(r0.envelope,key());
   else if(typeof r0==='string')rt=r0;
 }catch(e){}
-const blob='WB1.'+Buffer.from(JSON.stringify({d:dom,t:t,u:u,r:rt,e:Number(a.refreshExpiresAt||0)}),'utf8').toString('base64').replace(/\+/g,'-').replace(/\//g,'_').replace(/=+/g,'');
+let e=Number(a.refreshExpiresAt||0);
+if(!e&&a.refreshExpiresIn)e=Date.now()+Number(a.refreshExpiresIn)*1000;
+const blob='WB1.'+Buffer.from(JSON.stringify({d:dom,t:t,u:u,r:rt,e:e}),'utf8').toString('base64').replace(/\+/g,'-').replace(/\//g,'_').replace(/=+/g,'');
 console.log(blob);
 JS
 }
@@ -259,6 +261,21 @@ def checkin():
     return rc
 
 
+def _ts(v, base=None):
+    """把时间字段统一成绝对秒：兼容 毫秒时间戳 / 秒时间戳 / 剩余秒数(如 5183999)"""
+    try:
+        n = float(v or 0)
+    except Exception:
+        return 0
+    if n <= 0:
+        return 0
+    if n > 1e12:            # 毫秒
+        return int(n // 1000)
+    if n > 1e8:             # 秒级时间戳（1973 年以后）
+        return int(n)
+    return int((base if base else time.time()) + n)   # 剩余秒数
+
+
 def do_import(blob):
     blob = (blob or "").strip()
     if not blob:
@@ -273,7 +290,7 @@ def do_import(blob):
     if o.get("r"):
         acct["refreshToken"] = o.get("r")
     if o.get("e"):
-        acct["refreshExpiresAt"] = int(o.get("e") or 0)
+        acct["refreshExpiresAt"] = _ts(o.get("e"))
     if not acct["accessToken"]:
         log("凭证里没有 token")
         return 1
@@ -326,10 +343,9 @@ def apply_refresh(a):
     a["accessToken"] = d.get("accessToken")
     if d.get("refreshToken"):
         a["refreshToken"] = d.get("refreshToken")
-    if d.get("refreshExpiresAt"):
-        a["refreshExpiresAt"] = int(d.get("refreshExpiresAt"))
-    elif d.get("refreshExpiresIn"):
-        a["refreshExpiresAt"] = int(time.time() + int(d["refreshExpiresIn"]))
+    if d.get("refreshExpiresAt") or d.get("refreshExpiresIn"):
+        a["refreshExpiresAt"] = _ts(d.get("refreshExpiresAt") or d.get("refreshExpiresIn"))
+    a["lastRefreshTime"] = int(time.time())
     return True
 
 
@@ -387,8 +403,8 @@ def status():
         return 1
     log("账号数：%d" % len(accts))
     for a in accts:
-        exp = jwt(a.get("accessToken", "")).get("exp")
-        rexp = a.get("refreshExpiresAt") or 0
+        exp = jwt(a.get("accessToken", "")).get("exp") or _ts(a.get("expiresAt"))
+        rexp = _ts(a.get("refreshExpiresAt"))
         log("  uid=%s  到期=%s  续期=%s" % (
             a.get("uid") or "(空)",
             datetime.datetime.fromtimestamp(int(exp)).strftime("%Y-%m-%d") if exp else "未知",
